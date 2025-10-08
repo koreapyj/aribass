@@ -1,0 +1,26 @@
+{
+  "name": "aribass",
+  "version": "1.0.0",
+  "main": "app.ts",
+  "type": "module",
+  "bin": {
+    "aribass": "node app.ts"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/koreapyj/aribass.git"
+  },
+  "author": "koreapyj",
+  "license": "AGPL-3.0-or-later",
+  "bugs": {
+    "url": "https://github.com/koreapyj/aribass/issues"
+  },
+  "homepage": "https://github.com/koreapyj/aribass#readme",
+  "description": "",
+  "devDependencies": {
+    "@types/node": "^24.7.0"
+  },
+  "dependencies": {
+    "getopts": "^2.3.0"
+  }
+}
