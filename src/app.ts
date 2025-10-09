@@ -6,20 +6,46 @@ import ReadLine from 'node:readline';
 import getopts from 'getopts';
 
 const ARIB_INFINITY = 35999990;
+type State = {format: Record<string,string[]>} & Record<string,any>;
 
-type IAssDialogueAttr = Record<'Layer'|'Style'|'Name'|'MarginL'|'MarginR'|'MarginV'|'Effect'|'Text'|string,string> & {Start: number, End: number};
+type IAssDialogueAttr = Record<string,string> & {
+    Layer?: string,
+    Start: number,
+    End: number,
+    Style?: string,
+    Name?: string,
+    MarginL?: string,
+    MarginR?: string,
+    MarginV?: string,
+    Effect?: string,
+    Text: string
+};
 class AssDialogue {
-    static PATTERN = /^Dialogue: (?<Layer>\d+),(?<Start>[0-9:.]+),(?<End>[0-9:.]+),(?<Style>.*?),(?<Name>.*?),(?<MarginL>.*?),(?<MarginR>.*?),(?<MarginV>.*?),(?<Effect>.*?),(?<Text>.*)$/;
+    static PATTERN_TEXT_OVERRIDE = "\\{\\\\.*?\\}";
     attribs: IAssDialogueAttr;
+    state: State;
 
-    constructor(str: string) {
-        const parsedLine = AssDialogue.PATTERN.exec(str);
-        if(!parsedLine || !parsedLine.groups) throw new TypeError(`AssDialogue: Error parsing line '${str}'`);
+    constructor(str: string, state: State) {
+        let idx = 0, pos = 'Dialogue:'.length;
+        const attribs: Record<string,string> = {};
+        while(1) {
+            const prev = pos+1;
+            if(idx == state.format.events.length-1) {
+                pos = -1
+            }
+            else {
+                pos = str.indexOf(',', prev);
+            }
+            const value = str.substring(prev, pos===-1?Infinity:pos);
+            attribs[state.format.events[idx++]] = value;
+            if(pos===-1) break;
+        }
         this.attribs = {
-            ...parsedLine.groups,
-            Start: AssDialogue.parseTSString(parsedLine.groups.Start),
-            End: AssDialogue.parseTSString(parsedLine.groups.End),
+            ...attribs,
+            Start: AssDialogue.parseTSString(attribs.Start),
+            End: AssDialogue.parseTSString(attribs.End),
         } as IAssDialogueAttr;
+        this.state = state;
     }
 
     offset(ms: number) {
@@ -36,13 +62,50 @@ class AssDialogue {
         return this;
     }
 
-    toString(attr_override: IAssDialogueAttr) {
-        const attr = {...this.attribs, ...(attr_override||{})};
-        return `Dialogue: ${attr.Layer},${AssDialogue.toTSString(attr.Start)},${AssDialogue.toTSString(attr.End)},${attr.Style},${attr.Name},${attr.MarginL},${attr.MarginR},${attr.MarginV},${attr.Effect},${attr.Text.replace(/\{\\3a&Hff&\}/g,'')}`;
+    toString(format: string = 'ass') {
+        const attr: IAssDialogueAttr = {...this.attribs};
+        switch(format) {
+            case 'ass':
+                return `Dialogue: ${attr.Layer},${AssDialogue.toASSTSString(attr.Start)},${AssDialogue.toASSTSString(attr.End)},${attr.Style},${attr.Name},${attr.MarginL},${attr.MarginR},${attr.MarginV},${attr.Effect},${attr.Text.replace(/\{\\3a&Hff&\}/g,'')}`;
+            case 'webvtt': {
+                const cue_props: Record<string,string> = {};
+                const overrides = ((new RegExp(`^(${AssDialogue.PATTERN_TEXT_OVERRIDE})+`, 'g')).exec(attr.Text)?.[0].match(new RegExp(AssDialogue.PATTERN_TEXT_OVERRIDE, 'g')) || []).map(x=>x.substring(2,x.length-1));
+                const alignment = ((assalign)=>{
+                    const align = (assalign||2)-1;
+                    return {
+                        vertical: ~~(align/3),
+                        horizontal: align%3,
+                    }
+                })(Number(overrides.find(x=>x.startsWith('an'))?.substring(2)));
+                const pos = (()=>{
+                    const r = overrides.find(x=>x.startsWith('pos'))?.match(/^pos\s*\(\s*(?<x>\d+)\s*,\s*(?<y>\d+)\s*\)/) as RegExpMatchArray&{groups:{x:string,y:string}};
+                    if(!r) return;
+                    return {
+                        x: Number(r.groups.x),
+                        y: Number(r.groups.y),
+                    };
+                })();
+                if(alignment) {
+                    cue_props.align = ['start','center','end'][alignment.horizontal];
+                    cue_props.line = ['100%','50%','0%'][alignment.vertical];
+                }
+                if(pos) {
+                    const {PlayResX, PlayResY} = this.state.scriptInfo || {};
+                    if(!PlayResX || !PlayResY) {
+                        throw new TypeError('position declared but no player resolution provided');
+                    }
+                    cue_props.position = `${~~((pos.x/PlayResX)*100)}%`;
+                    cue_props.line = `${~~((pos.y/PlayResY)*100)}%`;
+                }
+                return `${AssDialogue.toVTTTSString(attr.Start)} --> ${AssDialogue.toVTTTSString(attr.End)}${cue_props?` ${Object.entries(cue_props).map(x=>x.join(':')).join(' ')}`:''}\n${attr.Text.replace(/\{\\.*?\}/g,'')}\n`;
+            } break;
+            default:
+                throw new TypeError(`Unknown format '${format}'`)
+        }
     }
 
-    static from(str: string) {
-        return new this(str);
+    static from(str: string, state: State) {
+        return new this(str, state);
     }
 
     static parseTSString(str: string) {
@@ -52,7 +115,15 @@ class AssDialogue {
     }
 
     static toTSString(time: number) {
+        return this.toASSTSString(time);
+    }
+
+    static toASSTSString(time: number) {
         return `${(~~(time/(60*60*1000))).toString().padStart(1,'0')}:${(~~(time%(60*60*1000)/(60*1000))).toString().padStart(2,'0')}:${(~~(time%(60*1000)/1000)).toString().padStart(2,'0')}.${(~~(time%1000)).toString().substring(0,2).padEnd(2,'0')}`;
+    }
+
+    static toVTTTSString(time: number) {
+        return `${(~~(time/(60*60*1000))).toString().padStart(2,'0')}:${(~~(time%(60*60*1000)/(60*1000))).toString().padStart(2,'0')}:${(~~(time%(60*1000)/1000)).toString().padStart(2,'0')}.${(~~(time%1000)).toString().substring(0,3).padEnd(3,'0')}`;
     }
 }
 
@@ -105,10 +176,11 @@ Options:
     const opts = getopts(process.argv.slice(2), {
         string: [
             'i',
+            'f',
         ],
         default: {
+            'f': 'ass',
             'shift': 0,
-            'shift-back': 0,
             'teikyou': [],
             'style': [],
         },
@@ -121,6 +193,10 @@ Options:
         else return help();
     }
     const inFileName = opts.i as string;
+    const format = opts.f as string;
+    const extname = {
+        'webvtt': 'vtt',
+    }[format] || format;
     const shifts = ((opts.shift instanceof Array ? opts.shift : [opts.shift]) as number[]|string[]).map(x => {
         let from: number = 0, to: number = Infinity, offset: number = 0;
         const arr = x.toString().split(':');
@@ -156,7 +232,7 @@ Options:
         return {gap, offset};
     })
     const styles: string[] = opts.style instanceof Array ? opts.style : [opts.style];
-    const outFileName = opts._.length == 1 ? opts._[0] as string : inFileName.substring(0, inFileName.length - Path.extname(inFileName).length) + '_sorted' + Path.extname(inFileName);
+    const outFileName = opts._.length == 1 ? opts._[0] as string : inFileName.substring(0, inFileName.length - Path.extname(inFileName).length) + '_sorted.' + extname;
 
     const readStream = FileSystem.createReadStream(inFileName);
     const writeStream = FileSystem.createWriteStream(outFileName);
@@ -167,40 +243,64 @@ Options:
     });
 
     const queue = new AssDialogueQueue;
-    const state: {styles: {keys: string[]}} & Record<string,any> = {
+    const state: State = {
         clause: null,
-        styles: {
-            keys: [],
-        },
+        format: {},
     };
     let last_end = 0;
     let teikyou_offset = 0;
     for await(const line of rl) {
         if(line.startsWith('[') && line.endsWith(']')) {
             state.clause = line.substring(1, line.length-1);
-            writeStream.write(line);
-            writeStream.write("\n");
+            switch(format) {
+                case 'ass': {
+                    writeStream.write(line);
+                    writeStream.write("\n");
+                } break;
+                case 'webvtt': {
+                    switch(state.clause) {
+                        case 'Script Info':
+                            writeStream.write("WEBVTT\n");
+                            break;
+                        case 'Events':
+                            writeStream.write("\n");
+                            break;
+                    }
+                }
+            }
             continue;
         }
         switch(state.clause) {
-            case 'V4+ Styles': {
-                if(line.startsWith('Format: ')) {
-                    state.styles = {
-                        keys: line.substring(line.indexOf(': ')+2).split(',').map(x=>x.replace(/^\s+|\s+$/g,'')),
-                    };
+            case 'Script Info': {
+                if(!state.scriptInfo) state.scriptInfo = {};
+                if(line.indexOf(':') !== -1) {
+                    const key = line.substring(0, line.indexOf(':'));
+                    const value = line.substring(line.indexOf(':')+1).trimStart();
+                    state.scriptInfo[key] = value;
+                }
+                if(format == 'ass') {
                     writeStream.write(line);
                     writeStream.write("\n");
+                }
+            } break;
+            case 'V4+ Styles': {
+                if(line.startsWith('Format: ')) {
+                    state.format.styles = line.substring(line.indexOf(': ')+2).split(',').map(x=>x.replace(/^\s+|\s+$/g,''));
+                    if(format == 'ass') {
+                        writeStream.write(line);
+                        writeStream.write("\n");
+                    }
                     continue;
                 }
                 if(line.startsWith('Style: ')) {
-                    if(!state.styles.keys.length) {
+                    if(!state.format.styles.length) {
                         console.error('Failed to parse styles');
                         process.exit(-1);
                     }
-                    const row = Object.fromEntries(line.substring(line.indexOf(': ')+2).split(',', state.styles.keys.length).map((val, idx) => ([state.styles.keys[idx], val])));
+                    const row = Object.fromEntries(line.substring(line.indexOf(': ')+2).split(',', state.format.styles.length).map((val, idx) => ([state.format.styles[idx], val])));
                     for(const r of styles) {
                         const k = r.substring(0,r.indexOf('='));
-                        const key = (state.styles.keys as string[]).find(x=>x.toLowerCase()==k.toLowerCase());
+                        const key = (state.format.styles as string[]).find(x=>x.toLowerCase()==k.toLowerCase());
                         const value = r.substring(r.indexOf('=')+1);
                         if(!key) {
                             console.error(`No such style key '${k}'`);
@@ -208,21 +308,28 @@ Options:
                         }
                         row[key] = value;
                     }
-                    writeStream.write(`Style: ${state.styles.keys.map(k=>row[k]).join(',')}`);
-                    writeStream.write("\n");
+                    if(format == 'ass') {
+                        writeStream.write(`Style: ${state.format.styles.map(k=>row[k]).join(',')}`);
+                        writeStream.write("\n");
+                    }
                     continue;
                 }
 
-                writeStream.write(line);
-                writeStream.write("\n");
+                if(format == 'ass'){
+                    writeStream.write(line);
+                    writeStream.write("\n");
+                }
             } break;
             case 'Events': {
                 if(line.startsWith('Format: ')) {
-                    writeStream.write(line);
-                    writeStream.write("\n");
+                    state.format.events = line.substring(line.indexOf(': ')+2).split(',').map(x=>x.replace(/^\s+|\s+$/g,''));
+                    if(format == 'ass') {
+                        writeStream.write(line);
+                        writeStream.write("\n");
+                    }
                     continue;
                 }
-                const buf = queue.push(AssDialogue.from(line))
+                const buf = queue.push(AssDialogue.from(line, state))
                 if(buf.length) {
                     if(teikyou_skips[0]) {
                         const diff = buf[0].attribs.Start - last_end;
@@ -234,20 +341,25 @@ Options:
                     }
                     last_end = buf[buf.length-1].attribs.End;
                     writeStream.write(buf.map(v=>{
+                        state.vtt_que_id=state.vtt_que_id||1;
                         v.offset(teikyou_offset);
                         v.offsetStart(shifts.filter(x=>x.from <= v.attribs.Start && x.to >= v.attribs.Start).reduce((sum, x) => sum + x.offset, 0));
                         v.offsetEnd(shifts.filter(x=>x.from <= v.attribs.End && x.to >= v.attribs.End).reduce((sum, x) => sum + x.offset, 0));
-                        return v;
+                        return `${format=='webvtt'?`${state.vtt_que_id++}\n`:''}${v.toString(format)}`;
                     }).join("\n") + "\n");
                 }
             } break;
             default: {
-                writeStream.write(line);
-                writeStream.write("\n");
+                if(format == 'ass') {
+                    writeStream.write(line);
+                    writeStream.write("\n");
+                }
             }
         }
     }
-    writeStream.write(queue.flush().join("\n"));
+    if(format == 'ass') {
+        writeStream.write(queue.flush().join("\n"));
+    }
     if(teikyou_skips.length) {
         console.error(`Unable to locate teikyou_skips ${teikyou_skips.map(x=>`${x.gap}:${x.offset}`).join(', ')}`);
         process.exit(-1);
